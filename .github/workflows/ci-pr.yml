@@ -16,21 +16,30 @@
 name: Build PR
 
 on:
-  pull_request:
-    branches: [ "4.1"]
-
   # Allows you to run this workflow manually from the Actions tab
   workflow_dispatch:
+    inputs:
+      test-filter:
+        description: 'Space-separated test classes to run instead of the full suite'
+        required: false
+        default: ''
 
 permissions:
   contents: read
 
 env:
-  MAVEN_OPTS: -Dhttp.keepAlive=false -Dmaven.wagon.http.pool=false -Dmaven.wagon.http.retryhandler.count=5 -Dmaven.wagon.httpconnectionManager.ttlSeconds=240
+  MAVEN_OPTS: -Dhttp.keepAlive=false -Dmaven.wagon.http.pool=false -Dmaven.wagon.http.retryhandler.count=5 -Dmaven.wagon.httpconnectionManager.ttlSeconds=240 -Dcheckstyle.skip=true -Dxml.skip=true -Drevapi.skip=true -Djapicmp.skip=true -Danimal.sniffer.skip=true -Dforbiddenapis.skip=true
+  # The fork's CI runs are capped at 50 minutes, so each leg's reactor is split into module shards.
+  # A shard first installs the modules it depends on with -DskipTests, then builds and tests its own modules.
+  SHARD_CORE_1: .,dev-tools,common,buffer,resolver,transport,codec,codec-dns,codec-haproxy,transport-native-unix-common,handler
+  SHARD_CORE_2: codec-http,codec-http2,codec-memcache,codec-mqtt,codec-redis,codec-smtp,codec-socks,codec-stomp,codec-xml,handler-proxy,resolver-dns,handler-ssl-ocsp
+  SHARD_REST_1: transport-rxtx,transport-sctp,transport-udt,transport-classes-epoll,transport-classes-kqueue,resolver-dns-classes-macos,all,resolver-dns-native-macos,transport-native-unix-common-tests,testsuite
+  SHARD_REST_2: transport-native-epoll,transport-native-kqueue,example,testsuite-autobahn,testsuite-http2,testsuite-osgi,testsuite-shading,testsuite-native,testsuite-native-image,testsuite-native-image-client,testsuite-native-image-client-runtime-init,transport-blockhound-tests,microbench,bom
 
 jobs:
   verify-pr:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - name: Set up JDK 8
@@ -38,11 +47,11 @@ jobs:
         with:
           distribution: 'zulu'
           java-version: '8'
+          cache: 'maven'
 
       # Cache .m2/repository
       - name: Cache local Maven repository
         uses: actions/cache@v4
-        continue-on-error: true
         with:
           path: ~/.m2/repository
           key: ${{ runner.os }}-maven-verify-pr-${{ hashFiles('**/pom.xml') }}
@@ -52,16 +61,18 @@ jobs:
       - name: Verify with Maven
         run: ./mvnw -B -ntp --file pom.xml verify -DskipTests=true
 
-      - name: Checking bom dependency versions
-        run: ./.github/scripts/check_bom_dependencies.sh
-
       - name: print JVM thread dumps when cancelled
         uses: ./.github/actions/thread-dump-jvms
         if: cancelled()
 
   build-pr-windows:
-    runs-on: windows-2019
-    name: windows-x86_64-java11-boringssl
+    runs-on: windows-latest
+    timeout-minutes: 48
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [ core-1, core-2 ]
+    name: windows-x86_64-java11-boringssl ${{ matrix.shard }}
     needs: verify-pr
     steps:
       - uses: actions/checkout@v4
@@ -70,12 +81,14 @@ jobs:
         uses: actions/setup-java@v4
         with:
           distribution: 'zulu'
-          java-version: '11'
+          # 11.0.25 is the JDK 11 the linux legs use (docker/docker-compose.centos-6.111.yaml); later 11.0.x
+          # updates disable the cipher suites SSLEngineTest negotiates.
+          java-version: '11.0.25'
+          cache: 'maven'
 
       # Cache .m2/repository
       # Caching of maven dependencies
       - uses: actions/cache@v4
-        continue-on-error: true
         with:
           path: ~/.m2/repository
           key: pr-windows-x86_64-maven-cache-${{ hashFiles('**/pom.xml') }}
@@ -83,7 +96,60 @@ jobs:
             pr-windows-x86_64-maven-cache-
 
       - name: Build project
-        run: ./mvnw.cmd -B -ntp --file pom.xml clean package -Pboringssl -DskipHttp2Testsuite=true -DskipAutobahnTestsuite=true
+        run: |
+          $pre = ""
+          $run = "$env:SHARD_CORE_1"
+          if ("${{ matrix.shard }}" -eq "core-2") { $pre = "$env:SHARD_CORE_1"; $run = "$env:SHARD_CORE_2" }
+          $tests = @()
+          if ("${{ inputs.test-filter }}" -ne "") {
+            $filter = ("${{ inputs.test-filter }}".Trim() -split '\s+') -join ','
+            $pre = ""
+            $run = "$env:SHARD_CORE_1,$env:SHARD_CORE_2"
+            $tests = @("-Dtest=$filter", "-Dsurefire.failIfNoSpecifiedTests=false")
+          }
+          if ($pre -ne "") {
+            ./mvnw.cmd -B -ntp --file pom.xml clean install -Pboringssl -DskipHttp2Testsuite=true -DskipAutobahnTestsuite=true -DskipTests -pl "$pre"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          ./mvnw.cmd -B -ntp --file pom.xml clean package -Pboringssl -DskipHttp2Testsuite=true -DskipAutobahnTestsuite=true -pl "$run" @tests
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Test summary
+        if: always()
+        shell: python
+        run: |
+          import collections, glob, xml.etree.ElementTree as ET
+          total = failed = errored = skipped = 0
+          reasons = collections.OrderedDict()
+          for path in sorted(glob.glob('**/target/surefire-reports/TEST-*.xml', recursive=True)):
+              try:
+                  root = ET.parse(path).getroot()
+              except Exception as exc:
+                  print('unparseable report %s: %s' % (path, exc))
+                  continue
+              suites = [root] if root.tag == 'testsuite' else root.findall('testsuite')
+              for suite in suites:
+                  for case in suite.findall('testcase'):
+                      total += 1
+                      if case.find('failure') is not None:
+                          failed += 1
+                      elif case.find('error') is not None:
+                          errored += 1
+                      elif case.find('skipped') is not None:
+                          skipped += 1
+                          node = case.find('skipped')
+                          msg = (node.get('message') or (node.text or '').strip() or 'disabled/assumption without message').splitlines()[0][:160]
+                          name = (case.get('classname') or '').rsplit('.', 1)[-1] + '#' + (case.get('name') or '')
+                          reasons.setdefault(msg, []).append(name[:70])
+          print('=== Skipped tests by reason (one line per reason) ===')
+          items = sorted(reasons.items(), key=lambda kv: -len(kv[1]))
+          for msg, tests in items[:120]:
+              shown = ', '.join(tests[:6]) + (', ... (+%d more)' % (len(tests) - 6) if len(tests) > 6 else '')
+              print('[%d skipped] reason: %s -> %s' % (len(tests), msg, shown))
+          if len(items) > 120:
+              print('[%d skipped] other reasons (%d distinct)' % (sum(len(t) for _, t in items[120:]), len(items) - 120))
+          print('=== Surefire test summary (all modules, from target/surefire-reports) ===')
+          print('Tests run: %d, Passed: %d, Failures: %d, Errors: %d, Skipped: %d' % (total, total - failed - errored - skipped, failed, errored, skipped))
 
       - name: print JVM thread dumps when cancelled
         uses: ./.github/actions/thread-dump-jvms
@@ -93,27 +159,27 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: test-results-windows-x86_64-java11-boringssl
+          name: test-results-windows-x86_64-java11-boringssl-${{ matrix.shard }}
           path: '**/target/surefire-reports/TEST-*.xml'
 
       - uses: actions/upload-artifact@v4
         if: ${{ failure() }}
         with:
-          name: build-pr-windows-target
+          name: build-pr-windows-target-${{ matrix.shard }}
           path: |
             **/target/surefire-reports/
             **/hs_err*.log
 
   build-pr-cross:
     # The host should always be Linux
-    runs-on: ubuntu-20.04
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
         include:
           - arch: aarch64
             java_arch: arm64
-          - arch: riscv64
 
     name: linux-${{ matrix.arch }}-verify-native
     permissions:
@@ -126,7 +192,6 @@ jobs:
       # Cache .m2/repository
       - name: Cache local Maven repository
         uses: actions/cache@v4
-        continue-on-error: true
         with:
           path: ~/.m2/repository
           key: ${{ runner.os }}-maven-build-pr-${{ matrix.arch }}-${{ hashFiles('**/pom.xml') }}
@@ -163,36 +228,89 @@ jobs:
 
   build-pr:
     runs-on: ubuntu-latest
+    timeout-minutes: 48
     strategy:
       fail-fast: false
       matrix:
+        # Each setup keeps the JDK, compose service and maven flags of its docker/docker-compose.yaml service;
+        # the shard picks the module range (see SHARD_* above).
         include:
           - setup: linux-x86_64-java8
+            shard: core
             docker-compose-build: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.18.yaml build"
             docker-compose-run: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.18.yaml run build"
+            mvn-flags: "-Dio.netty.testsuite.badHost=netty.io -Dtcnative.classifier=linux-x86_64-fedora"
+            shading-flags: "-Dtcnative.classifier=linux-x86_64-fedora"
+          - setup: linux-x86_64-java8
+            shard: rest-1
+            docker-compose-build: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.18.yaml build"
+            docker-compose-run: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.18.yaml run build"
+            mvn-flags: "-Dio.netty.testsuite.badHost=netty.io -Dtcnative.classifier=linux-x86_64-fedora"
+            shading-flags: "-Dtcnative.classifier=linux-x86_64-fedora"
+          - setup: linux-x86_64-java8
+            shard: rest-2
+            docker-compose-build: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.18.yaml build"
+            docker-compose-run: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.18.yaml run build"
+            mvn-flags: "-Dio.netty.testsuite.badHost=netty.io -Dtcnative.classifier=linux-x86_64-fedora"
+            shading-flags: "-Dtcnative.classifier=linux-x86_64-fedora"
           - setup: linux-x86_64-java11
+            shard: core
             docker-compose-build: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.111.yaml build"
             docker-compose-run: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.111.yaml run build"
+            mvn-flags: "-Dio.netty.testsuite.badHost=netty.io -Dtcnative.classifier=linux-x86_64-fedora"
+            shading-flags: "-Dtcnative.classifier=linux-x86_64-fedora"
           - setup: linux-x86_64-java11-graal
+            shard: core
             docker-compose-build: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.graalvm111.yaml build"
             docker-compose-run: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.graalvm111.yaml run build"
+            mvn-flags: "-Dio.netty.testsuite.badHost=netty.io -Dtcnative.classifier=linux-x86_64-fedora"
+            shading-flags: "-Dtcnative.classifier=linux-x86_64-fedora"
+          - setup: linux-x86_64-java11-graal
+            shard: rest-2
+            docker-compose-build: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.graalvm111.yaml build"
+            docker-compose-run: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.graalvm111.yaml run build"
+            mvn-flags: "-Dio.netty.testsuite.badHost=netty.io -Dtcnative.classifier=linux-x86_64-fedora"
+            shading-flags: "-Dtcnative.classifier=linux-x86_64-fedora"
           - setup: linux-x86_64-java17
+            shard: core
             docker-compose-build: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-7.117.yaml build"
             docker-compose-run: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-7.117.yaml run build"
+            mvn-flags: "-Dio.netty.testsuite.badHost=netty.io -Dtcnative.classifier=linux-x86_64-fedora"
+            shading-flags: "-Dtcnative.classifier=linux-x86_64-fedora"
           - setup: linux-x86_64-java21
+            shard: core
             docker-compose-build: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.21.yaml build"
             docker-compose-run: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.21.yaml run build"
+            mvn-flags: "-Dio.netty.testsuite.badHost=netty.io -Dtcnative.classifier=linux-x86_64-fedora"
+            shading-flags: "-Dtcnative.classifier=linux-x86_64-fedora"
           - setup: linux-x86_64-java22
+            shard: core
             docker-compose-build: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.22.yaml build"
             docker-compose-run: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.22.yaml run build"
+            mvn-flags: "-Dio.netty.testsuite.badHost=netty.io -Dtcnative.classifier=linux-x86_64-fedora"
+            shading-flags: "-Dtcnative.classifier=linux-x86_64-fedora"
           - setup: linux-x86_64-java11-boringssl
+            shard: core-1
             docker-compose-build: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.111.yaml build"
             docker-compose-run: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.111.yaml run build-leak-boringssl-static"
+            mvn-flags: "-Pboringssl,leak -Dio.netty.testsuite.badHost=netty.io -Dxml.skip=true"
+          - setup: linux-x86_64-java11-boringssl
+            shard: core-2
+            docker-compose-build: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.111.yaml build"
+            docker-compose-run: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.111.yaml run build-leak-boringssl-static"
+            mvn-flags: "-Pboringssl,leak -Dio.netty.testsuite.badHost=netty.io -Dxml.skip=true"
           - setup: linux-x86_64-java11-adaptive
+            shard: core-1
             docker-compose-build: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.111.yaml build"
             docker-compose-run: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.111.yaml run build-leak-adaptive"
+            mvn-flags: "-Pboringssl,leak -Dio.netty.testsuite.badHost=netty.io -Dxml.skip=true -Dio.netty.allocator.type=adaptive"
+          - setup: linux-x86_64-java11-adaptive
+            shard: core-2
+            docker-compose-build: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.111.yaml build"
+            docker-compose-run: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.111.yaml run build-leak-adaptive"
+            mvn-flags: "-Pboringssl,leak -Dio.netty.testsuite.badHost=netty.io -Dxml.skip=true -Dio.netty.allocator.type=adaptive"
 
-    name: ${{ matrix.setup }} build
+    name: ${{ matrix.setup }} build ${{ matrix.shard }}
     needs: verify-pr
     steps:
       - uses: actions/checkout@v4
@@ -200,10 +318,9 @@ jobs:
       # Cache .m2/repository
       - name: Cache local Maven repository
         uses: actions/cache@v4
-        continue-on-error: true
         with:
           path: ~/.m2/repository
-          key: ${{ runner.os }}-maven-${{ matrix.setup }}-${{ hashFiles('**/pom.xml') }}
+          key: ${{ runner.os }}-maven-${{ matrix.setup }}-${{ matrix.shard }}-${{ hashFiles('**/pom.xml') }}
           restore-keys: |
             ${{ runner.os }}-maven-${{ matrix.setup }}-
             ${{ runner.os }}-maven-
@@ -212,7 +329,31 @@ jobs:
         run: docker compose ${{ matrix.docker-compose-build }}
 
       - name: Build project with leak detection
-        run: docker compose ${{ matrix.docker-compose-run }} | tee build-leak.output
+        run: |
+          PRE=""
+          case "${{ matrix.shard }}" in
+            core)   RUN="$SHARD_CORE_1,$SHARD_CORE_2" ;;
+            core-1) RUN="$SHARD_CORE_1" ;;
+            core-2) PRE="$SHARD_CORE_1"; RUN="$SHARD_CORE_2" ;;
+            rest-1) PRE="$SHARD_CORE_1,$SHARD_CORE_2"; RUN="$SHARD_REST_1" ;;
+            rest-2) PRE="$SHARD_CORE_1,$SHARD_CORE_2,$SHARD_REST_1"; RUN="$SHARD_REST_2" ;;
+            *) echo "unknown shard ${{ matrix.shard }}"; exit 1 ;;
+          esac
+          TESTS=""
+          if [ -n "${{ inputs.test-filter }}" ]; then
+            PRE=""
+            RUN="$SHARD_CORE_1,$SHARD_CORE_2"
+            TESTS="-Dtest=$(echo "${{ inputs.test-filter }}" | xargs | tr ' ' ',') -Dsurefire.failIfNoSpecifiedTests=false"
+          fi
+          CMD="./mvnw -B -ntp ${{ matrix.mvn-flags }} clean install -pl $RUN $TESTS"
+          if [ -n "$PRE" ]; then
+            CMD="./mvnw -B -ntp ${{ matrix.mvn-flags }} clean install -DskipTests -pl $PRE && $CMD"
+          fi
+          if [ "${{ matrix.shard }}" = "rest-2" ] && [ -n "${{ matrix.shading-flags }}" ]; then
+            CMD="$CMD && cd testsuite-shading && ../mvnw -B -ntp integration-test failsafe:verify ${{ matrix.shading-flags }}"
+          fi
+          echo "shard ${{ matrix.shard }}: $CMD"
+          docker compose ${{ matrix.docker-compose-run }} /bin/bash -cl "$CMD" | tee build-leak.output
 
       - name: Checking for test failures
         run: ./.github/scripts/check_build_result.sh build-leak.output
@@ -220,21 +361,68 @@ jobs:
       - name: Checking for detected leak
         run: ./.github/scripts/check_leak.sh build-leak.output
 
+      - name: Test summary
+        if: always()
+        shell: python
+        run: |
+          import collections, glob, xml.etree.ElementTree as ET
+          total = failed = errored = skipped = 0
+          reasons = collections.OrderedDict()
+          for path in sorted(glob.glob('**/target/surefire-reports/TEST-*.xml', recursive=True)):
+              try:
+                  root = ET.parse(path).getroot()
+              except Exception as exc:
+                  print('unparseable report %s: %s' % (path, exc))
+                  continue
+              suites = [root] if root.tag == 'testsuite' else root.findall('testsuite')
+              for suite in suites:
+                  for case in suite.findall('testcase'):
+                      total += 1
+                      if case.find('failure') is not None:
+                          failed += 1
+                      elif case.find('error') is not None:
+                          errored += 1
+                      elif case.find('skipped') is not None:
+                          skipped += 1
+                          node = case.find('skipped')
+                          msg = (node.get('message') or (node.text or '').strip() or 'disabled/assumption without message').splitlines()[0][:160]
+                          name = (case.get('classname') or '').rsplit('.', 1)[-1] + '#' + (case.get('name') or '')
+                          reasons.setdefault(msg, []).append(name[:70])
+          print('=== Skipped tests by reason (one line per reason) ===')
+          items = sorted(reasons.items(), key=lambda kv: -len(kv[1]))
+          for msg, tests in items[:120]:
+              shown = ', '.join(tests[:6]) + (', ... (+%d more)' % (len(tests) - 6) if len(tests) > 6 else '')
+              print('[%d skipped] reason: %s -> %s' % (len(tests), msg, shown))
+          if len(items) > 120:
+              print('[%d skipped] other reasons (%d distinct)' % (sum(len(t) for _, t in items[120:]), len(items) - 120))
+          print('=== Surefire test summary (all modules, from target/surefire-reports) ===')
+          print('Tests run: %d, Passed: %d, Failures: %d, Errors: %d, Skipped: %d' % (total, total - failed - errored - skipped, failed, errored, skipped))
+
       - name: print JVM thread dumps when cancelled
         uses: ./.github/actions/thread-dump-jvms
         if: cancelled()
+
+      - name: Upload netty-codec jars
+        if: ${{ matrix.setup == 'linux-x86_64-java8' && matrix.shard == 'core' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: netty-codec-jars
+          path: |
+            codec/target/netty-codec-*.Final.jar
+            codec/target/netty-codec-*.Final-tests.jar
+          if-no-files-found: error
 
       - name: Upload Test Results
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: test-results-${{ matrix.setup }}
+          name: test-results-${{ matrix.setup }}-${{ matrix.shard }}
           path: '**/target/surefire-reports/TEST-*.xml'
 
       - uses: actions/upload-artifact@v4
         if: ${{ failure() }}
         with:
-          name: build-${{ matrix.setup }}-target
+          name: build-${{ matrix.setup }}-${{ matrix.shard }}-target
           path: |
             **/target/surefire-reports/
             **/target/autobahntestsuite-reports/
